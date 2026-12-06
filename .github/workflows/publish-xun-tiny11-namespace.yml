@@ -1,33 +1,114 @@
 name: Publish xun Tiny11 to Namespace
 
+run-name: Publish xun Tiny11 to Namespace
+
 on:
   workflow_run:
     workflows:
       - Build xun Tiny11 ARM64 deployment
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: GitHub Actions run ID of a successful Tiny11 build
+        required: true
+        type: string
 
 permissions:
   actions: read
   contents: read
 
+concurrency:
+  group: xun-tiny11-namespace-publish
+  cancel-in-progress: false
+
 jobs:
   publish:
-    if: github.event.workflow_run.conclusion == 'success'
+    name: Publish deployment package to Namespace artifact storage
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: namespace-profile-windows
+    timeout-minutes: 120
+
     steps:
-      - uses: actions/download-artifact@v8
+      - name: Download completed Tiny11 deployment artifact
+        uses: actions/download-artifact@v8
         with:
           name: xun-tiny11-arm64-deployment
           path: namespace-upload
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
-          run-id: ${{ github.event.workflow_run.id }}
-      - uses: namespace-actions/upload-artifact@v1
+          run-id: ${{ github.event_name == 'workflow_dispatch' && inputs.source_run_id || github.event.workflow_run.id }}
+
+      - name: Verify deployment package before publishing
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'namespace-upload'
+          $required = @(
+            'setup.exe',
+            'autounattend.xml',
+            'efi\boot\bootaa64.efi',
+            'boot\boot.sdi',
+            'sources\boot.wim',
+            'sources\install.wim',
+            'Support\activate_root_drivers.cmd',
+            'Support\UEFI\Mu-xun-v4.img',
+            'Support\ESP\EFI\BOOT\BOOTAA64.EFI',
+            'Support\UMD\xungpu_d3d10.dll',
+            'Metadata\offline-drivers.txt',
+            'DEPLOYMENT.txt'
+          )
+          foreach ($relative in $required) {
+            $file = Join-Path $root $relative
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Deployment artifact is incomplete; missing: $relative"
+            }
+          }
+          $infFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'Support\Drivers') -Filter '*.inf' -Recurse -File)
+          if ($infFiles.Count -ne 15) {
+            throw "Expected 15 xun driver INF files, found $($infFiles.Count)."
+          }
+          $wimPath = Join-Path $root 'sources\install.wim'
+          $wimInfo = (& dism.exe /Get-WimInfo "/WimFile:$wimPath" /Index:1 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) {
+            throw "The deployment install.wim failed DISM validation. $wimInfo"
+          }
+          if ($wimInfo -notmatch '(?im)^\s*Architecture\s*:\s*(ARM64|AArch64)\s*$') {
+            throw 'The deployment install.wim is not ARM64.'
+          }
+          $files = @(Get-ChildItem -LiteralPath $root -File -Recurse)
+          $totalBytes = ($files | Measure-Object -Property Length -Sum).Sum
+          Write-Host "Verified $($files.Count) files, $([math]::Round($totalBytes / 1GB, 2)) GiB total."
+
+      - name: Publish package to Namespace
+        id: namespace_upload
+        uses: namespace-actions/upload-artifact@v1
         with:
-          name: xun-tiny11-arm64-deployment
+          name: xun-tiny11-arm64-deployment-${{ github.event.workflow_run.run_number || inputs.source_run_id }}
           path: namespace-upload/
           if-no-files-found: error
-          compression-level: 0
           retention-days: 30
+          compression-level: 0
           overwrite: true
+
+      - name: Report Namespace publication
+        shell: powershell
+        env:
+          NAMESPACE_ARTIFACT_ID: ${{ steps.namespace_upload.outputs['artifact-id'] }}
+          SOURCE_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.source_run_id || github.event.workflow_run.id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host 'Published xun Tiny11 ARM64 deployment to Namespace artifact storage.'
+          Write-Host "Namespace artifact ID: $env:NAMESPACE_ARTIFACT_ID"
+          Write-Host "Source GitHub Actions run ID: $env:SOURCE_RUN_ID"
+          @(
+            '## Namespace publication successful'
+            ''
+            "- Namespace artifact: xun-tiny11-arm64-deployment-$env:SOURCE_RUN_ID"
+            "- Namespace artifact ID: $env:NAMESPACE_ARTIFACT_ID"
+            "- Source build run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN_ID"
+            '- Storage: Namespace workspace artifact storage'
+            ''
+            'Use nsc artifact list to inspect stored artifacts in the Namespace workspace.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
