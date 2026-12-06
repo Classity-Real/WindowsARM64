@@ -80,7 +80,7 @@ jobs:
           $actualHash = (Get-FileHash -LiteralPath $esd -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "install.esd SHA256: $actualHash"
 
-          $expectedHash = ($env:INPUT_ESD_SHA256 -replace "\\s", "").ToLowerInvariant()
+          $expectedHash = ($env:INPUT_ESD_SHA256 -replace "\s", "").ToLowerInvariant()
           if (![string]::IsNullOrWhiteSpace($expectedHash) -and $actualHash -ne $expectedHash) {
             throw "SHA-256 mismatch. Expected $expectedHash, got $actualHash."
           }
@@ -100,7 +100,7 @@ jobs:
           }
           Write-Host $imageInfo
 
-          if ($imageInfo -notmatch "(?im)^\\s*Architecture\\s*:\\s*(ARM64|AArch64)\\s*$") {
+          if ($imageInfo -notmatch "(?im)^\s*Architecture\s*:\s*(ARM64|AArch64)\s*$") {
             throw "Image index 1 is not reported as ARM64 by DISM. Refusing to service it."
           }
 
@@ -115,7 +115,7 @@ jobs:
 
           $drivers = Join-Path $support "Drivers"
           $firmware = Join-Path $support "FW"
-          $umd = Join-Path $support "UMD\\xungpu_d3d10.dll"
+          $umd = Join-Path $support "UMD\xungpu_d3d10.dll"
 
           $expected = @(
             "XunAudio", "XunBacklight", "XunBattery", "XunBluetooth", "XunButtons",
@@ -123,7 +123,7 @@ jobs:
             "XunRpm", "XunSpeaker", "XunTouch", "XunUsb", "XunWifi"
           )
           foreach ($name in $expected) {
-            $inf = Join-Path $drivers "$name\\$name.inf"
+            $inf = Join-Path $drivers "$name\$name.inf"
             if (!(Test-Path -LiteralPath $inf)) {
               throw "Required xun driver INF is missing: $inf"
             }
@@ -143,10 +143,10 @@ jobs:
           if (!(Test-Path -LiteralPath (Join-Path $support "activate_root_drivers.cmd"))) {
             throw "activate_root_drivers.cmd is missing from the bundle."
           }
-          if (!(Test-Path -LiteralPath (Join-Path $support "UEFI\\Mu-xun-v4.img"))) {
+          if (!(Test-Path -LiteralPath (Join-Path $support "UEFI\Mu-xun-v4.img"))) {
             throw "Mu-xun-v4.img is missing from the bundle."
           }
-          if (!(Test-Path -LiteralPath (Join-Path $support "ESP\\EFI\\BOOT\\BOOTAA64.EFI"))) {
+          if (!(Test-Path -LiteralPath (Join-Path $support "ESP\EFI\BOOT\BOOTAA64.EFI"))) {
             throw "BOOTAA64.EFI is missing from the bundle."
           }
 
@@ -186,20 +186,20 @@ jobs:
             }
             $mounted = $true
 
-            & dism.exe "/Image:$mount" /Add-Driver "/Driver:$env:XUN_SUPPORT\\Drivers" /Recurse /ForceUnsigned
+            & dism.exe "/Image:$mount" /Add-Driver "/Driver:$env:XUN_SUPPORT\Drivers" /Recurse /ForceUnsigned
             if ($LASTEXITCODE -ne 0) {
               throw "DISM driver injection failed with exit code $LASTEXITCODE."
             }
 
-            $system32 = Join-Path $mount "Windows\\System32"
+            $system32 = Join-Path $mount "Windows\System32"
             if (!(Test-Path -LiteralPath $system32)) {
-              throw "Mounted image does not contain Windows\\System32."
+              throw "Mounted image does not contain Windows\System32."
             }
-            Copy-Item -LiteralPath (Join-Path $env:XUN_SUPPORT "UMD\\xungpu_d3d10.dll") -Destination (Join-Path $system32 "xungpu_d3d10.dll") -Force
+            Copy-Item -LiteralPath (Join-Path $env:XUN_SUPPORT "UMD\xungpu_d3d10.dll") -Destination (Join-Path $system32 "xungpu_d3d10.dll") -Force
 
-            $fwTarget = Join-Path $mount "xun\\fw"
+            $fwTarget = Join-Path $mount "xun\fw"
             $null = New-Item -ItemType Directory -Force -Path $fwTarget
-            Copy-Item -Path (Join-Path $env:XUN_SUPPORT "FW\\*.bin") -Destination $fwTarget -Force
+            Copy-Item -Path (Join-Path $env:XUN_SUPPORT "FW\*.bin") -Destination $fwTarget -Force
 
             $stagedReport = Join-Path $env:XUN_WORK "offline-drivers.txt"
             & dism.exe "/Image:$mount" /Get-Drivers /Format:Table 2>&1 | Out-File -FilePath $stagedReport -Encoding utf8
@@ -243,7 +243,7 @@ jobs:
 
           Copy-Item -LiteralPath $env:XUN_WIM -Destination (Join-Path $output "install.wim")
           Copy-Item -Path (Join-Path $env:XUN_SUPPORT "*") -Destination (Join-Path $output "Support") -Recurse -Force
-          Copy-Item -LiteralPath $env:XUN_OFFLINE_DRIVERS -Destination (Join-Path $output "Metadata\\offline-drivers.txt")
+          Copy-Item -LiteralPath $env:XUN_OFFLINE_DRIVERS -Destination (Join-Path $output "Metadata\offline-drivers.txt")
 
           $buildInfo = @(
             "Device: Xiaomi Redmi Pad SE (xun, SM6225)",
@@ -251,9 +251,9 @@ jobs:
             "Edition: Windows 11 Pro (as supplied by the source image)",
             "Architecture: ARM64 (validated using DISM)",
             "Offline servicing: 15 xun INF driver packages staged with DISM /Add-Driver /Recurse /ForceUnsigned",
-            "Mesa UMD: Support\\UMD\\xungpu_d3d10.dll copied to Windows\\System32",
-            "Touch firmware: Support\\FW\\*.bin copied to \\xun\\fw",
-            "Post-boot: run Support\\activate_root_drivers.cmd as Administrator, then reboot",
+            "Mesa UMD: Support\UMD\xungpu_d3d10.dll copied to Windows\System32",
+            "Touch firmware: Support\FW\*.bin copied to \xun\fw",
+            "Post-boot: run Support\activate_root_drivers.cmd as Administrator, then reboot",
             "Boot firmware and ESP files are included under Support but are NOT flashed or installed by this workflow.",
             "Tiny11 ESD SHA256: $env:XUN_ESD_SHA256",
             "Driver bundle SHA256: $env:XUN_DRIVER_SHA256",
@@ -263,11 +263,11 @@ jobs:
 
           $sumLines = @()
           Get-ChildItem -LiteralPath $output -File -Recurse | Sort-Object FullName | ForEach-Object {
-            $relative = $_.FullName.Substring($output.Length).TrimStart('\\') -replace '\\\\','/'
+            $relative = $_.FullName.Substring($output.Length).TrimStart('\') -replace '\\','/'
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $sumLines += "$hash  $relative"
           }
-          $sumLines | Set-Content -LiteralPath (Join-Path $output "Metadata\\SHA256SUMS.txt") -Encoding ASCII
+          $sumLines | Set-Content -LiteralPath (Join-Path $output "Metadata\SHA256SUMS.txt") -Encoding ASCII
 
           Write-Host "Deployment package contents:"
           Get-ChildItem -LiteralPath $output -Recurse -File | Select-Object FullName,Length | Format-Table -AutoSize
