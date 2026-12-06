@@ -80,7 +80,7 @@ jobs:
           $actualHash = (Get-FileHash -LiteralPath $esd -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "install.esd SHA256: $actualHash"
 
-          $expectedHash = ($env:INPUT_ESD_SHA256 -replace "\s", "").ToLowerInvariant()
+          $expectedHash = ([string]$env:INPUT_ESD_SHA256 -replace "\s", "").ToLowerInvariant()
           if (![string]::IsNullOrWhiteSpace($expectedHash) -and $actualHash -ne $expectedHash) {
             throw "SHA-256 mismatch. Expected $expectedHash, got $actualHash."
           }
