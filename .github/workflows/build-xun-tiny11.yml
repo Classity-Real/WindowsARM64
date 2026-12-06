@@ -5,12 +5,12 @@ run-name: xun Tiny11 ARM64 - ${{ github.run_number }}
 on:
   workflow_dispatch:
     inputs:
-      tiny11_esd_url:
-        description: "Direct HTTPS download URL for Tiny11 ARM64 install.esd (leave blank when TINY11_ESD_URL secret is configured)"
+      tiny11_iso_url:
+        description: "Direct HTTPS download URL for the Tiny11 ARM64 ISO (leave blank when TINY11_ISO_URL secret is configured)"
         required: false
         type: string
-      tiny11_esd_sha256:
-        description: "Optional SHA-256 of install.esd"
+      tiny11_iso_sha256:
+        description: "Optional SHA-256 of the Tiny11 ARM64 ISO"
         required: false
         type: string
 
@@ -23,20 +23,20 @@ concurrency:
 
 jobs:
   build:
-    name: Export WIM, inject xun drivers, package
+    name: Extract ISO, export WIM, inject xun drivers, package
     runs-on: namespace-profile-windows
     timeout-minutes: 240
 
     env:
-      INPUT_ESD_URL: ${{ inputs.tiny11_esd_url }}
-      SECRET_ESD_URL: ${{ secrets.TINY11_ESD_URL }}
-      INPUT_ESD_SHA256: ${{ inputs.tiny11_esd_sha256 }}
+      INPUT_ISO_URL: ${{ inputs.tiny11_iso_url }}
+      SECRET_ISO_URL: ${{ secrets.TINY11_ISO_URL }}
+      INPUT_ISO_SHA256: ${{ inputs.tiny11_iso_sha256 }}
 
     steps:
       - name: Checkout driver bundle
         uses: actions/checkout@v6
 
-      - name: Validate runner and download Tiny11 ESD
+      - name: Validate runner and download Tiny11 ARM64 ISO
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
@@ -46,55 +46,139 @@ jobs:
           if (Test-Path -LiteralPath $work) {
             Remove-Item -LiteralPath $work -Recurse -Force
           }
-
           $null = New-Item -ItemType Directory -Force -Path $work
-          $esd = Join-Path $work "install.esd"
 
           $driveLetter = [System.IO.Path]::GetPathRoot($work).Substring(0, 1)
           $drive = Get-PSDrive -Name $driveLetter
-          if ($null -eq $drive -or $drive.Free -lt 35GB) {
+          if ($null -eq $drive -or $drive.Free -lt 50GB) {
             $free = if ($null -eq $drive) { "unknown" } else { [math]::Round($drive.Free / 1GB, 2) }
-            throw "Runner scratch drive needs at least 35 GB free; available: $free GB."
+            throw "Runner scratch drive needs at least 50 GB free for ISO extraction and offline image servicing; available: $free GB."
           }
 
-          $url = $env:SECRET_ESD_URL
+          $url = $env:SECRET_ISO_URL
           if ([string]::IsNullOrWhiteSpace($url)) {
-            $url = $env:INPUT_ESD_URL
+            $url = $env:INPUT_ISO_URL
           }
           if ([string]::IsNullOrWhiteSpace($url)) {
-            throw "Provide tiny11_esd_url or configure the repository secret TINY11_ESD_URL."
+            throw "Provide tiny11_iso_url or configure the repository secret TINY11_ISO_URL."
           }
 
-          $uri = [Uri]$url
+          try {
+            $uri = [Uri]$url
+          }
+          catch {
+            throw "tiny11_iso_url is not a valid URL."
+          }
           if ($uri.Scheme -ne "https") {
-            throw "The Tiny11 ESD source must use HTTPS."
+            throw "The Tiny11 ISO source must use HTTPS."
           }
 
-          Write-Host "Downloading Tiny11 ARM64 install.esd..."
-          Invoke-WebRequest -Uri $uri.AbsoluteUri -OutFile $esd -UseBasicParsing -TimeoutSec 3600
-
-          if (!(Test-Path -LiteralPath $esd) -or (Get-Item -LiteralPath $esd).Length -lt 1MB) {
-            throw "The downloaded install.esd is missing or unexpectedly small."
+          $iso = Join-Path $work "tiny11-arm64.iso"
+          Write-Host "Downloading Tiny11 ARM64 ISO..."
+          if (!(Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+            throw "curl.exe is required on this Windows runner."
+          }
+          & curl.exe --location --fail --show-error --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 7200 --output $iso $uri.AbsoluteUri
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISO download failed with curl exit code $LASTEXITCODE."
           }
 
-          $actualHash = (Get-FileHash -LiteralPath $esd -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "install.esd SHA256: $actualHash"
+          if (!(Test-Path -LiteralPath $iso) -or (Get-Item -LiteralPath $iso).Length -lt 256MB) {
+            throw "The downloaded Tiny11 ISO is missing or unexpectedly small."
+          }
 
-          $expectedHash = ([string]$env:INPUT_ESD_SHA256 -replace "\s", "").ToLowerInvariant()
+          $actualHash = (Get-FileHash -LiteralPath $iso -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Tiny11 ISO SHA256: $actualHash"
+
+          $expectedHash = ([string]$env:INPUT_ISO_SHA256 -replace "\s", "").ToLowerInvariant()
           if (![string]::IsNullOrWhiteSpace($expectedHash) -and $actualHash -ne $expectedHash) {
             throw "SHA-256 mismatch. Expected $expectedHash, got $actualHash."
           }
 
           "XUN_WORK=$work" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "XUN_ESD=$esd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "XUN_ESD_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "XUN_ISO=$iso" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "XUN_ISO_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Extract ISO and locate Windows installation image
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (!(Get-Command Mount-DiskImage -ErrorAction SilentlyContinue)) {
+            throw "Mount-DiskImage is unavailable. This workflow requires the Windows Storage PowerShell module."
+          }
+
+          $media = Join-Path $env:XUN_WORK "iso-media"
+          $null = New-Item -ItemType Directory -Force -Path $media
+          $mountedImage = $null
+
+          try {
+            Write-Host "Mounting Tiny11 ISO..."
+            $mountedImage = Mount-DiskImage -ImagePath $env:XUN_ISO -StorageType ISO -PassThru -ErrorAction Stop
+            $volumes = @($mountedImage | Get-Disk | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter })
+            if ($volumes.Count -eq 0) {
+              throw "The mounted ISO has no accessible drive-letter volume."
+            }
+
+            $volume = $volumes | Sort-Object Size -Descending | Select-Object -First 1
+            $sourceRoot = "$($volume.DriveLetter):\"
+            Write-Host "Extracting all ISO files from $sourceRoot ..."
+            & robocopy.exe $sourceRoot $media /E /COPY:DAT /DCOPY:DAT /R:2 /W:2 /NFL /NDL /NP /NJH /NJS
+            $copyCode = $LASTEXITCODE
+            if ($copyCode -ge 8) {
+              throw "ISO extraction failed with robocopy exit code $copyCode."
+            }
+          }
+          finally {
+            if ($null -ne $mountedImage) {
+              Dismount-DiskImage -ImagePath $env:XUN_ISO -ErrorAction SilentlyContinue
+            }
+          }
+
+          $sources = Join-Path $media "sources"
+          $esd = Join-Path $sources "install.esd"
+          $wim = Join-Path $sources "install.wim"
+
+          if (!(Test-Path -LiteralPath (Join-Path $sources "boot.wim"))) {
+            throw "The extracted ISO is missing sources\boot.wim."
+          }
+          if (!(Test-Path -LiteralPath (Join-Path $media "setup.exe"))) {
+            throw "The extracted ISO is missing setup.exe."
+          }
+          if (!(Test-Path -LiteralPath (Join-Path $media "efi\boot\bootaa64.efi"))) {
+            throw "The extracted ISO does not contain the ARM64 UEFI loader efi\boot\bootaa64.efi."
+          }
+
+          if (Test-Path -LiteralPath $esd) {
+            $sourceImage = $esd
+            $sourceFormat = "esd"
+          }
+          elseif (Test-Path -LiteralPath $wim) {
+            $sourceImage = $wim
+            $sourceFormat = "wim"
+          }
+          else {
+            $splitImages = @(Get-ChildItem -LiteralPath $sources -Filter "install*.swm" -File -ErrorAction SilentlyContinue)
+            if ($splitImages.Count -gt 0) {
+              throw "This ISO contains split install*.swm images. This workflow currently supports install.esd or install.wim."
+            }
+            throw "The extracted ISO has neither sources\install.esd nor sources\install.wim."
+          }
+
+          Write-Host "Found Windows image: sources\install.$sourceFormat"
+          "XUN_MEDIA=$media" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "XUN_SOURCE_IMAGE=$sourceImage" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "XUN_SOURCE_FORMAT=$sourceFormat" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          Remove-Item -LiteralPath $env:XUN_ISO -Force
+          Write-Host "Removed downloaded ISO after successful extraction to reclaim runner storage."
 
       - name: Validate ARM64 image and xun bundle
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
 
-          $imageInfo = (& dism.exe /Get-ImageInfo "/ImageFile:$env:XUN_ESD" /Index:1 2>&1 | Out-String)
+          $imageInfo = (& dism.exe /Get-ImageInfo "/ImageFile:$env:XUN_SOURCE_IMAGE" /Index:1 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0) {
             throw "DISM could not read image index 1. $imageInfo"
           }
@@ -154,12 +238,12 @@ jobs:
           "XUN_SUPPORT=$support" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "XUN_DRIVER_SHA256=$driverHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Export selected ESD image to WIM
+      - name: Export selected ISO image to servicing WIM
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           $wim = Join-Path $env:XUN_WORK "install.wim"
-          & dism.exe /Export-Image "/SourceImageFile:$env:XUN_ESD" /SourceIndex:1 "/DestinationImageFile:$wim" /Compress:max /CheckIntegrity
+          & dism.exe /Export-Image "/SourceImageFile:$env:XUN_SOURCE_IMAGE" /SourceIndex:1 "/DestinationImageFile:$wim" /Compress:max /CheckIntegrity
           if ($LASTEXITCODE -ne 0) {
             throw "DISM /Export-Image failed with exit code $LASTEXITCODE."
           }
@@ -228,7 +312,7 @@ jobs:
 
           "XUN_OFFLINE_DRIVERS=$stagedReport" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Assemble deployment package
+      - name: Assemble complete Windows setup and deployment package
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
@@ -236,26 +320,53 @@ jobs:
           if (Test-Path -LiteralPath $output) {
             Remove-Item -LiteralPath $output -Recurse -Force
           }
-
           $null = New-Item -ItemType Directory -Force -Path $output
+
+          Write-Host "Copying the complete extracted Tiny11 setup media..."
+          & robocopy.exe $env:XUN_MEDIA $output /E /COPY:DAT /DCOPY:DAT /R:2 /W:2 /NFL /NDL /NP /NJH /NJS
+          $copyCode = $LASTEXITCODE
+          if ($copyCode -ge 8) {
+            throw "Could not assemble Windows setup media; robocopy exit code $copyCode."
+          }
+
+          $outputSources = Join-Path $output "sources"
+          if (!(Test-Path -LiteralPath $outputSources)) {
+            throw "Windows setup media sources directory is missing from the package."
+          }
+
+          $setupWim = Join-Path $outputSources "install.wim"
+          Copy-Item -LiteralPath $env:XUN_WIM -Destination $setupWim -Force
+          $oldEsd = Join-Path $outputSources "install.esd"
+          if (Test-Path -LiteralPath $oldEsd) {
+            Remove-Item -LiteralPath $oldEsd -Force
+          }
+          Get-ChildItem -LiteralPath $outputSources -Filter "install*.swm" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          if (!(Test-Path -LiteralPath (Join-Path $output "setup.exe")) -or
+              !(Test-Path -LiteralPath (Join-Path $output "efi\boot\bootaa64.efi")) -or
+              !(Test-Path -LiteralPath (Join-Path $outputSources "boot.wim")) -or
+              !(Test-Path -LiteralPath $setupWim)) {
+            throw "The assembled Windows ARM64 setup media is incomplete."
+          }
+
           $null = New-Item -ItemType Directory -Force -Path (Join-Path $output "Support")
           $null = New-Item -ItemType Directory -Force -Path (Join-Path $output "Metadata")
-
-          Copy-Item -LiteralPath $env:XUN_WIM -Destination (Join-Path $output "install.wim")
           Copy-Item -Path (Join-Path $env:XUN_SUPPORT "*") -Destination (Join-Path $output "Support") -Recurse -Force
           Copy-Item -LiteralPath $env:XUN_OFFLINE_DRIVERS -Destination (Join-Path $output "Metadata\offline-drivers.txt")
 
           $buildInfo = @(
             "Device: Xiaomi Redmi Pad SE (xun, SM6225)",
-            "Image: Tiny11 ARM64, source index 1",
-            "Edition: Windows 11 Pro (as supplied by the source image)",
+            "Image: Tiny11 ARM64, extracted from supplied ISO",
+            "Original image: sources\install.$env:XUN_SOURCE_FORMAT, source index 1",
             "Architecture: ARM64 (validated using DISM)",
+            "Serviced setup image: sources\install.wim",
+            "Setup media: complete ISO contents are included at the package root (boot, efi, sources, setup.exe, and other original media files)",
             "Offline servicing: 15 xun INF driver packages staged with DISM /Add-Driver /Recurse /ForceUnsigned",
             "Mesa UMD: Support\UMD\xungpu_d3d10.dll copied to Windows\System32",
             "Touch firmware: Support\FW\*.bin copied to \xun\fw",
             "Post-boot: run Support\activate_root_drivers.cmd as Administrator, then reboot",
             "Boot firmware and ESP files are included under Support but are NOT flashed or installed by this workflow.",
-            "Tiny11 ESD SHA256: $env:XUN_ESD_SHA256",
+            "Tiny11 ISO SHA256: $env:XUN_ISO_SHA256",
             "Driver bundle SHA256: $env:XUN_DRIVER_SHA256",
             "Built UTC: $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
           )
