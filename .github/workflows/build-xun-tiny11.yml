@@ -99,40 +99,90 @@ jobs:
           "XUN_ISO=$iso" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "XUN_ISO_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Extract ISO and locate Windows installation image
+      - name: Extract ISO with 7-Zip and locate Windows installation image
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
 
-          if (!(Get-Command Mount-DiskImage -ErrorAction SilentlyContinue)) {
-            throw "Mount-DiskImage is unavailable. This workflow requires the Windows Storage PowerShell module."
-          }
-
           $media = Join-Path $env:XUN_WORK "iso-media"
           $null = New-Item -ItemType Directory -Force -Path $media
-          $mountedImage = $null
 
-          try {
-            Write-Host "Mounting Tiny11 ISO..."
-            $mountedImage = Mount-DiskImage -ImagePath $env:XUN_ISO -StorageType ISO -PassThru -ErrorAction Stop
-            $volumes = @($mountedImage | Get-Disk | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter })
-            if ($volumes.Count -eq 0) {
-              throw "The mounted ISO has no accessible drive-letter volume."
-            }
+          $sevenZip = $null
+          $command = Get-Command 7z.exe -ErrorAction SilentlyContinue
+          if ($null -ne $command) {
+            $sevenZip = $command.Source
+          }
 
-            $volume = $volumes | Sort-Object Size -Descending | Select-Object -First 1
-            $sourceRoot = "$($volume.DriveLetter):\"
-            Write-Host "Extracting all ISO files from $sourceRoot ..."
-            & robocopy.exe $sourceRoot $media /E /COPY:DAT /DCOPY:DAT /R:2 /W:2 /NFL /NDL /NP /NJH /NJS
-            $copyCode = $LASTEXITCODE
-            if ($copyCode -ge 8) {
-              throw "ISO extraction failed with robocopy exit code $copyCode."
+          $candidatePaths = @(
+            (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
+            (Join-Path $env:ProgramW6432 "7-Zip\7z.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\7-Zip\7z.exe"),
+            "C:\ProgramData\chocolatey\bin\7z.exe"
+          )
+          if ([string]::IsNullOrWhiteSpace($sevenZip)) {
+            foreach ($candidate in $candidatePaths) {
+              if (![string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
+                $sevenZip = $candidate
+                break
+              }
             }
           }
-          finally {
-            if ($null -ne $mountedImage) {
-              Dismount-DiskImage -ImagePath $env:XUN_ISO -ErrorAction SilentlyContinue
+
+          if ([string]::IsNullOrWhiteSpace($sevenZip)) {
+            if (Get-Command choco.exe -ErrorAction SilentlyContinue) {
+              Write-Host "7-Zip is not installed; installing it through Chocolatey..."
+              & choco.exe install 7zip --yes --no-progress
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Chocolatey installation failed; trying the official 7-Zip installer."
+              }
+              foreach ($candidate in $candidatePaths) {
+                if (![string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
+                  $sevenZip = $candidate
+                  break
+                }
+              }
             }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($sevenZip)) {
+            Write-Host "Downloading the current x64 installer from the official 7-Zip website..."
+            $downloadPage = Invoke-WebRequest -Uri "https://www.7-zip.org/download.html" -UseBasicParsing
+            $match = [regex]::Match($downloadPage.Content, 'href="(?<path>a/7z[0-9]+-x64\.exe)"')
+            if (!$match.Success) {
+              throw "Could not find the current 64-bit 7-Zip installer on the official download page."
+            }
+
+            $installerUrl = "https://www.7-zip.org/$($match.Groups['path'].Value)"
+            $installer = Join-Path $env:XUN_WORK "7zip-installer.exe"
+            Invoke-WebRequest -Uri $installerUrl -OutFile $installer -UseBasicParsing
+            $installProcess = Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru
+            if ($installProcess.ExitCode -ne 0) {
+              throw "The official 7-Zip installer failed with exit code $($installProcess.ExitCode)."
+            }
+
+            foreach ($candidate in $candidatePaths) {
+              if (![string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
+                $sevenZip = $candidate
+                break
+              }
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($sevenZip) -or !(Test-Path -LiteralPath $sevenZip)) {
+            throw "7-Zip could not be located or installed on this Windows runner."
+          }
+
+          Write-Host "Using 7-Zip: $sevenZip"
+          Write-Host "Testing the Tiny11 ISO archive..."
+          & $sevenZip t $env:XUN_ISO
+          if ($LASTEXITCODE -ne 0) {
+            throw "7-Zip could not validate the downloaded ISO; exit code $LASTEXITCODE."
+          }
+
+          Write-Host "Extracting all ISO contents..."
+          & $sevenZip x $env:XUN_ISO "-o$media" -y
+          if ($LASTEXITCODE -ne 0) {
+            throw "7-Zip ISO extraction failed with exit code $LASTEXITCODE."
           }
 
           $sources = Join-Path $media "sources"
