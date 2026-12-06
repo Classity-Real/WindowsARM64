@@ -378,6 +378,8 @@ jobs:
           if ($copyCode -ge 8) {
             throw "Could not assemble Windows setup media; robocopy exit code $copyCode."
           }
+          Write-Host "Robocopy completed successfully with exit code $copyCode (codes 0-7 are success)."
+          $global:LASTEXITCODE = 0
 
           $outputSources = Join-Path $output "sources"
           if (!(Test-Path -LiteralPath $outputSources)) {
