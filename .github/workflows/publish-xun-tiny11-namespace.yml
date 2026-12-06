@@ -1,0 +1,33 @@
+name: Publish xun Tiny11 to Namespace
+
+on:
+  workflow_run:
+    workflows:
+      - Build xun Tiny11 ARM64 deployment
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  publish:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: namespace-profile-windows
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: xun-tiny11-arm64-deployment
+          path: namespace-upload
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - uses: namespace-actions/upload-artifact@v1
+        with:
+          name: xun-tiny11-arm64-deployment
+          path: namespace-upload/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
