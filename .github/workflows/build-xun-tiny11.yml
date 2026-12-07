@@ -328,7 +328,7 @@ jobs:
             }
             $mounted = $true
 
-            & dism.exe "/Image:$mount" /Add-Driver "/Driver:$env:XUN_SUPPORT\Drivers" /Recurse /ForceUnsigned
+            & dism.exe /Image:"$mount" /Add-Driver /Driver:"$env:XUN_SUPPORT\Drivers" /Recurse /ForceUnsigned
             if ($LASTEXITCODE -ne 0) {
               throw "DISM driver injection failed with exit code $LASTEXITCODE."
             }
@@ -344,7 +344,7 @@ jobs:
             Copy-Item -Path (Join-Path $env:XUN_SUPPORT "FW\*.bin") -Destination $fwTarget -Force
 
             $stagedReport = Join-Path $env:XUN_WORK "offline-drivers.txt"
-            & dism.exe "/Image:$mount" /Get-Drivers /Format:Table 2>&1 | Out-File -FilePath $stagedReport -Encoding utf8
+            & dism.exe /Image:"$mount" /Get-Drivers /Format:Table 2>&1 | Out-File -FilePath $stagedReport -Encoding utf8
             if ($LASTEXITCODE -ne 0) {
               throw "Could not verify the offline driver store."
             }
